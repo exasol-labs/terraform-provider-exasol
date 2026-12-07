@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.4] - 2026-12-07
+
+### Security
+- Release artifacts are signed with a new GPG key. The previous signing key was replaced. Releases from 0.3.4 on carry a `SHA256SUMS.sig` made with the new key; older releases keep their original signature
+- Build with Go 1.27.4 instead of Go 1.27.3 for GO-2026-6859 (`net/http`, `MaxBytesReader` header race)
+- Update `github.com/andybalholm/brotli` from v1.2.3 to v1.2.7 (GO-2026-6888), `github.com/klauspost/compress` from v1.20.0 to v1.20.5 (GO-2026-6865) and `github.com/gorilla/websocket` from v1.5.3 to the fixed commit `d67f41855da4` (GO-2026-6278; no tagged release contains the fix). These are indirect dependencies of `exasol-driver-go` v1.2.0, the newest driver release. `govulncheck` on Linux, Windows, macOS and FreeBSD reports none of these after the update
+
 ## [0.3.3] - 2026-10-30
 
 ### Security
