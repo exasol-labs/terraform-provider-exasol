@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Update `golang.org/x/net` from v0.62.0 to v0.64.0 (GO-2026-7051, GO-2026-7052), with `golang.org/x/crypto` v0.60.0, `golang.org/x/sys` v0.50.0 and `golang.org/x/text` v0.44.0
 - Update `github.com/andybalholm/brotli` from v1.2.3 to v1.2.7 (GO-2026-6888), `github.com/klauspost/compress` from v1.20.0 to v1.20.5 (GO-2026-6865) and `github.com/gorilla/websocket` from v1.5.3 to the fixed commit `d67f41855da4` (GO-2026-6278; no tagged release contains the fix). These are indirect dependencies of `exasol-driver-go` v1.2.0, the newest driver release. `govulncheck` on Linux, Windows, macOS and FreeBSD reports none of these after the update
 
+### Fixed
+- `exasol_object_privilege` with `privileges = ["ALL"]` now detects a partial revoke outside Terraform. Exasol stores ALL as one row per privilege. Before, the provider treated ALL as held while any one of these rows existed, so revoking for example only SELECT showed no change in the plan. Now the provider records, right after GRANT ALL, the rows Exasol created, and compares them on every refresh. When a row is missing, the plan shows the privileges that are left, and apply grants ALL again. The rows are read from Exasol, not from a fixed list, because they depend on the object type, the grantee (a user gets REFERENCES, a role does not) and the Exasol version. For grants created with an earlier provider version, or imported, the rows that exist at the first refresh are recorded; a privilege that was already missing at that point is not detected
+- Changing `privileges` to a list that contains `ALL` no longer revokes the privileges that ALL includes before granting ALL, so the grantee does not lose access for a moment during the apply
+
 ### Changed
 - Update `crazy-max/ghaction-import-gpg` from v7.0.0 to v7.1.0 in the release job, still pinned to a commit SHA
 

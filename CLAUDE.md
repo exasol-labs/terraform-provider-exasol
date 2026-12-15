@@ -230,7 +230,7 @@ Resources detect drift by:
 Common drift issues:
 - **Case sensitivity**: Exasol stores identifiers in uppercase, ensure comparisons use uppercase
 - **WITH ADMIN OPTION**: Check exact boolean values, handle `"TRUE"`/`"true"` variations (see `role_grant_resource.go:154-164`)
-- **ALL privilege**: Some views expand `ALL` to individual privileges, check for both
+- **ALL privilege**: Exasol stores `ALL` as one row per privilege in `EXA_DBA_OBJ_PRIVS`, and the rows depend on object type, grantee (users get REFERENCES, roles do not) and Exasol version. `exasol_object_privilege` records the rows created by `GRANT ALL` in private state (`all_privileges` key) and compares them in Read; never hard-code the expansion
 
 ### Working with Exasol SQL
 

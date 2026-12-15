@@ -44,7 +44,12 @@ func (r *ObjectPrivilegeResource) Schema(_ context.Context, _ resource.SchemaReq
 			"Object privileges include SELECT, INSERT, UPDATE, DELETE on tables; " +
 			"USAGE, CREATE TABLE on schemas; etc. " +
 			"You can specify a single privilege or a list of privileges. " +
-			"Use 'ALL' to grant all applicable privileges for the object type.",
+			"Use 'ALL' to grant all applicable privileges for the object type. " +
+			"Exasol stores ALL as one privilege row per privilege, and which rows it creates depends on the " +
+			"object type, the grantee (REFERENCES is granted to users, never to roles) and the Exasol version. " +
+			"The provider records the rows Exasol created for ALL and reports drift when any of them is revoked " +
+			"outside Terraform; apply then grants ALL again. For grants created before provider 0.3.4, or imported, " +
+			"the rows that exist at the first refresh are recorded.",
 		Attributes: map[string]schema.Attribute{
 			"grantee": schema.StringAttribute{
 				Required:    true,
@@ -132,7 +137,9 @@ func (r *ObjectPrivilegeResource) Create(ctx context.Context, req resource.Creat
 
 	plan.ID = types.StringValue(objectPrivilegeID(plan))
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-	resp.Diagnostics.Append(storeObjectTarget(ctx, resp.Private, unquotedName(plan.ObjectName.ValueString()))...)
+	target := unquotedName(plan.ObjectName.ValueString())
+	resp.Diagnostics.Append(storeObjectTarget(ctx, resp.Private, target)...)
+	resp.Diagnostics.Append(recordAllPrivileges(ctx, r.db, resp.Private, grantee, objectType, target, privileges)...)
 }
 
 func (r *ObjectPrivilegeResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -168,15 +175,51 @@ func (r *ObjectPrivilegeResource) Read(ctx context.Context, req resource.ReadReq
 
 	// Check if privileges exist
 	var foundPrivileges []string
+	seen := make(map[string]bool)
+	found := func(priv string) {
+		if !seen[priv] {
+			seen[priv] = true
+			foundPrivileges = append(foundPrivileges, priv)
+		}
+	}
 	for _, privilege := range privileges {
 		priv := strings.ToUpper(privilege)
+		if priv == "ALL" {
+			// Exasol stores ALL as one row per privilege. ALL is held while
+			// every row recorded after GRANT ALL still exists. Otherwise state
+			// gets the rows that are left, so the plan shows the drift and
+			// apply grants ALL again.
+			rows, err := cachedObjectPrivilegeRows(ctx, r.db, r.reads, grantee, objectType, objectName)
+			if err != nil {
+				resp.Diagnostics.AddError("Read object privilege failed", err.Error())
+				return
+			}
+			recorded, known := knownAllPrivileges(ctx, req.Private)
+			if !known && len(rows) > 0 {
+				// State from before the rows were recorded, or an import: the
+				// rows that exist now become the reference.
+				recorded = rows
+				resp.Diagnostics.Append(storeAllPrivileges(ctx, resp.Private, rows)...)
+			}
+			if len(rows) > 0 && containsAll(rows, recorded) {
+				found("ALL")
+				continue
+			}
+			tflog.Info(ctx, "ALL privilege incomplete, rows were revoked outside Terraform", map[string]any{
+				"grantee": grantee, "object": objectName, "recorded": recorded, "present": rows,
+			})
+			for _, row := range rows {
+				found(row)
+			}
+			continue
+		}
 		exists, err := cachedObjectPrivilegeExists(ctx, r.db, r.reads, grantee, priv, objectType, objectName)
 		if err != nil {
 			resp.Diagnostics.AddError("Read object privilege failed", err.Error())
 			return
 		}
 		if exists {
-			foundPrivileges = append(foundPrivileges, priv)
+			found(priv)
 		}
 	}
 
@@ -310,9 +353,11 @@ func (r *ObjectPrivilegeResource) Update(ctx context.Context, req resource.Updat
 					keep[strings.ToUpper(p)] = true
 				}
 			}
+			// ALL covers every object privilege: nothing to revoke where it stays.
+			keepAll := sameLocation && keep["ALL"]
 			for _, privilege := range oldPrivileges {
 				priv := strings.ToUpper(privilege)
-				if keep[priv] {
+				if keep[priv] || keepAll {
 					continue
 				}
 				exists, err := checkObjectPrivilegeExists(ctx, r.db, curGrantee, priv, oldObjectType, curObject)
@@ -369,9 +414,11 @@ func (r *ObjectPrivilegeResource) Update(ctx context.Context, req resource.Updat
 		// Revoke privileges that are no longer in the list. Lookup and REVOKE
 		// use the known target, as in the other branches; it equals newTarget
 		// here (otherwise the branch above runs).
+		// ALL covers every object privilege, so with ALL in the new list
+		// nothing is revoked (e.g. the rows left after a partial REVOKE).
 		lookupName := oldTarget
 		for priv := range oldPrivSet {
-			if newPrivSet[priv] {
+			if newPrivSet[priv] || newPrivSet["ALL"] {
 				continue
 			}
 			exists, err := checkObjectPrivilegeExists(ctx, r.db, newGrantee, priv, newObjectType, lookupName)
@@ -406,6 +453,7 @@ func (r *ObjectPrivilegeResource) Update(ctx context.Context, req resource.Updat
 	plan.ID = types.StringValue(objectPrivilegeID(plan))
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	resp.Diagnostics.Append(storeObjectTarget(ctx, resp.Private, newTarget)...)
+	resp.Diagnostics.Append(recordAllPrivileges(ctx, r.db, resp.Private, newGrantee, newObjectType, newTarget, newPrivileges)...)
 }
 
 func (r *ObjectPrivilegeResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -527,17 +575,7 @@ func checkObjectPrivilegeExists(ctx context.Context, db *sql.DB, grantee, privil
 		"object_name": objectName,
 	})
 
-	// EXA_DBA_OBJ_PRIVS stores SCHEMA.TABLE as OBJECT_SCHEMA + OBJECT_NAME, and a
-	// schema as OBJECT_NAME with an empty OBJECT_SCHEMA.
-	where := `GRANTEE = ? AND OBJECT_TYPE = ? AND OBJECT_NAME = ?`
-	args := []any{grantee, objectType}
-	unquoted := strings.ReplaceAll(objectName, `"`, "")
-	if schema, name, qualified := strings.Cut(unquoted, "."); qualified {
-		where += ` AND OBJECT_SCHEMA = ?`
-		args = append(args, name, schema)
-	} else {
-		args = append(args, unquoted)
-	}
+	where, args := objectPrivilegeWhere(grantee, objectType, objectName)
 
 	// Special handling for "ALL" privilege
 	if privilege == "ALL" {
@@ -576,10 +614,45 @@ func checkObjectPrivilegeExists(ctx context.Context, db *sql.DB, grantee, privil
 	return true, nil
 }
 
-// cachedObjectPrivilegeExists is checkObjectPrivilegeExists on the read cache,
-// for Read. It matches the same rows: OBJECT_SCHEMA only when objectName is
-// qualified, and for ALL any privilege, because Exasol may list ALL expanded.
-func cachedObjectPrivilegeExists(ctx context.Context, db *sql.DB, reads *exasolclient.ReadCache, grantee, privilege, objectType, objectName string) (bool, error) {
+// objectPrivilegeWhere selects the EXA_DBA_OBJ_PRIVS rows of one grantee on one
+// object. EXA_DBA_OBJ_PRIVS stores SCHEMA.TABLE as OBJECT_SCHEMA + OBJECT_NAME,
+// and a schema as OBJECT_NAME with an empty OBJECT_SCHEMA.
+func objectPrivilegeWhere(grantee, objectType, objectName string) (string, []any) {
+	where := `GRANTEE = ? AND OBJECT_TYPE = ? AND OBJECT_NAME = ?`
+	args := []any{grantee, objectType}
+	unquoted := strings.ReplaceAll(objectName, `"`, "")
+	if schema, name, qualified := strings.Cut(unquoted, "."); qualified {
+		where += ` AND OBJECT_SCHEMA = ?`
+		args = append(args, name, schema)
+	} else {
+		args = append(args, unquoted)
+	}
+	return where, args
+}
+
+// objectPrivilegeRows lists the privileges a grantee holds on an object,
+// sorted, read directly (not from the read cache).
+func objectPrivilegeRows(ctx context.Context, db *sql.DB, grantee, objectType, objectName string) ([]string, error) {
+	where, args := objectPrivilegeWhere(grantee, objectType, objectName)
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT PRIVILEGE FROM EXA_DBA_OBJ_PRIVS WHERE `+where+` ORDER BY PRIVILEGE`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var privs []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		privs = append(privs, p)
+	}
+	return privs, rows.Err()
+}
+
+// cachedObjectPrivilegeRows is objectPrivilegeRows on the read cache, for Read.
+// It matches OBJECT_SCHEMA only when objectName is qualified.
+func cachedObjectPrivilegeRows(ctx context.Context, db *sql.DB, reads *exasolclient.ReadCache, grantee, objectType, objectName string) ([]string, error) {
 	unquoted := strings.ReplaceAll(objectName, `"`, "")
 	schema, name, qualified := strings.Cut(unquoted, ".")
 	if !qualified {
@@ -589,17 +662,49 @@ func cachedObjectPrivilegeExists(ctx context.Context, db *sql.DB, reads *exasolc
 		`SELECT GRANTEE, OBJECT_TYPE, OBJECT_NAME, OBJECT_SCHEMA, PRIVILEGE FROM EXA_DBA_OBJ_PRIVS`,
 		grantee, objectType, name)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
+	seen := make(map[string]bool)
+	var privs []string
 	for _, row := range rows {
 		if qualified && (!row[3].Valid || row[3].String != schema) {
 			continue
 		}
-		if privilege == "ALL" || row[4].String == privilege {
-			return true, nil
+		if !seen[row[4].String] {
+			seen[row[4].String] = true
+			privs = append(privs, row[4].String)
 		}
 	}
-	return false, nil
+	sort.Strings(privs)
+	return privs, nil
+}
+
+// containsAll reports whether have includes every entry of want.
+func containsAll(have, want []string) bool {
+	set := make(map[string]bool, len(have))
+	for _, h := range have {
+		set[h] = true
+	}
+	for _, w := range want {
+		if !set[w] {
+			return false
+		}
+	}
+	return true
+}
+
+// cachedObjectPrivilegeExists is checkObjectPrivilegeExists on the read cache,
+// for Read. It matches the same rows: OBJECT_SCHEMA only when objectName is
+// qualified, and for ALL any privilege, because Exasol may list ALL expanded.
+func cachedObjectPrivilegeExists(ctx context.Context, db *sql.DB, reads *exasolclient.ReadCache, grantee, privilege, objectType, objectName string) (bool, error) {
+	privs, err := cachedObjectPrivilegeRows(ctx, db, reads, grantee, objectType, objectName)
+	if err != nil {
+		return false, err
+	}
+	if privilege == "ALL" {
+		return len(privs) > 0, nil
+	}
+	return containsAll(privs, []string{privilege}), nil
 }
 
 // objectTargetKey stores the exact object a privilege was granted on (SCHEMA or
@@ -646,3 +751,62 @@ func storeObjectTarget(ctx context.Context, p privateSetter, target string) diag
 
 // unquotedName is the configured object name as qualify() targets it.
 func unquotedName(name string) string { return strings.ReplaceAll(name, `"`, "") }
+
+// allPrivilegesKey stores in private state the privilege rows Exasol created
+// for GRANT ALL. Exasol does not store ALL: it writes one row per privilege,
+// and which rows depends on the object type, on the grantee (REFERENCES goes
+// to users, never to roles) and on the Exasol version. Read compares the
+// current rows with this list, so a partial REVOKE outside Terraform shows as
+// drift without a hard-coded expansion that could go wrong on another version.
+const allPrivilegesKey = "all_privileges"
+
+// knownAllPrivileges returns the recorded ALL rows, if any.
+func knownAllPrivileges(ctx context.Context, p privateGetter) ([]string, bool) {
+	if p == nil {
+		return nil, false
+	}
+	raw, diags := p.GetKey(ctx, allPrivilegesKey)
+	if diags.HasError() || len(raw) == 0 {
+		return nil, false
+	}
+	var privs []string
+	if err := json.Unmarshal(raw, &privs); err != nil || len(privs) == 0 {
+		return nil, false
+	}
+	return privs, true
+}
+
+// storeAllPrivileges records the ALL rows; an empty list removes the record.
+func storeAllPrivileges(ctx context.Context, p privateSetter, privs []string) diag.Diagnostics {
+	if p == nil {
+		return nil
+	}
+	if len(privs) == 0 {
+		return p.SetKey(ctx, allPrivilegesKey, nil)
+	}
+	raw, err := json.Marshal(privs)
+	if err != nil {
+		var diags diag.Diagnostics
+		diags.AddError("Store ALL privileges failed", err.Error())
+		return diags
+	}
+	return p.SetKey(ctx, allPrivilegesKey, raw)
+}
+
+// recordAllPrivileges records, after a grant, the rows ALL expanded to. Without
+// ALL in privileges the record is removed.
+func recordAllPrivileges(ctx context.Context, db *sql.DB, p privateSetter, grantee, objectType, target string, privileges []string) diag.Diagnostics {
+	for _, priv := range privileges {
+		if strings.ToUpper(priv) != "ALL" {
+			continue
+		}
+		rows, err := objectPrivilegeRows(ctx, db, grantee, objectType, target)
+		if err != nil {
+			var diags diag.Diagnostics
+			diags.AddError("Read ALL privileges failed", err.Error())
+			return diags
+		}
+		return storeAllPrivileges(ctx, p, rows)
+	}
+	return storeAllPrivileges(ctx, p, nil)
+}
