@@ -4,12 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.3.4] - 2026-12-07
+## [0.3.4] - 2026-12-15
 
 ### Security
 - Release artifacts are signed with a new GPG key. The previous signing key was replaced. Releases from 0.3.4 on carry a `SHA256SUMS.sig` made with the new key; older releases keep their original signature
-- Build with Go 1.27.4 instead of Go 1.27.3 for GO-2026-6859 (`net/http`, `MaxBytesReader` header race)
+- Build with Go 1.27.5 instead of Go 1.27.3. Go 1.27.4 fixes GO-2026-6859 (`net/http`, `MaxBytesReader` header race). Go 1.27.5 fixes GO-2026-7051 (CVE-2026-97044, CPU use in IDNA processing in `net/http`), GO-2026-7052 (CVE-2026-97047, CPU use in `net/http/httputil` and HTTP/2 trailer handling) and GO-2026-7038 (CVE-2026-97050, memory use in `encoding/json` decoding)
+- Update `golang.org/x/net` from v0.62.0 to v0.64.0 (GO-2026-7051, GO-2026-7052), with `golang.org/x/crypto` v0.60.0, `golang.org/x/sys` v0.50.0 and `golang.org/x/text` v0.44.0
 - Update `github.com/andybalholm/brotli` from v1.2.3 to v1.2.7 (GO-2026-6888), `github.com/klauspost/compress` from v1.20.0 to v1.20.5 (GO-2026-6865) and `github.com/gorilla/websocket` from v1.5.3 to the fixed commit `d67f41855da4` (GO-2026-6278; no tagged release contains the fix). These are indirect dependencies of `exasol-driver-go` v1.2.0, the newest driver release. `govulncheck` on Linux, Windows, macOS and FreeBSD reports none of these after the update
+
+### Changed
+- Update `crazy-max/ghaction-import-gpg` from v7.0.0 to v7.1.0 in the release job, still pinned to a commit SHA
 
 ## [0.3.3] - 2026-10-30
 
