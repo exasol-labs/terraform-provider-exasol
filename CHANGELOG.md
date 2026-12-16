@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.4] - 2026-12-15
+
+### Security
+- Release artifacts are signed with a new GPG key. The previous signing key was replaced. Releases from 0.3.4 on carry a `SHA256SUMS.sig` made with the new key; older releases keep their original signature
+- Build with Go 1.27.5 instead of Go 1.27.3. Go 1.27.4 fixes GO-2026-6859 (`net/http`, `MaxBytesReader` header race). Go 1.27.5 fixes GO-2026-7051 (CVE-2026-97044, CPU use in IDNA processing in `net/http`), GO-2026-7052 (CVE-2026-97047, CPU use in `net/http/httputil` and HTTP/2 trailer handling) and GO-2026-7038 (CVE-2026-97050, memory use in `encoding/json` decoding)
+- Update `golang.org/x/net` from v0.62.0 to v0.64.0 (GO-2026-7051, GO-2026-7052), with `golang.org/x/crypto` v0.60.0, `golang.org/x/sys` v0.50.0 and `golang.org/x/text` v0.44.0
+- Update `github.com/andybalholm/brotli` from v1.2.3 to v1.2.7 (GO-2026-6888), `github.com/klauspost/compress` from v1.20.0 to v1.20.5 (GO-2026-6865) and `github.com/gorilla/websocket` from v1.5.3 to the fixed commit `d67f41855da4` (GO-2026-6278; no tagged release contains the fix). These are indirect dependencies of `exasol-driver-go` v1.2.0, the newest driver release. `govulncheck` on Linux, Windows, macOS and FreeBSD reports none of these after the update
+
+### Fixed
+- `exasol_object_privilege` with `privileges = ["ALL"]` now detects a partial revoke outside Terraform. Exasol stores ALL as one row per privilege. Before, the provider treated ALL as held while any one of these rows existed, so revoking for example only SELECT showed no change in the plan. Now the provider records, right after GRANT ALL, the rows Exasol created, and compares them on every refresh. When a row is missing, the plan shows the privileges that are left, and apply grants ALL again. The rows are read from Exasol, not from a fixed list, because they depend on the object type, the grantee (a user gets REFERENCES, a role does not) and the Exasol version. For grants created with an earlier provider version, or imported, the rows that exist at the first `terraform apply` (or `terraform apply -refresh-only`) are recorded; `terraform plan` does not save them. A privilege that was already missing at that point is not detected. To make sure such a grant is complete, run `terraform apply -replace=<address>` once: it grants ALL again and records the full set
+- Changing `privileges` to a list that contains `ALL` no longer revokes privileges that ALL includes. Before, `["SELECT"]` to `["ALL"]` revoked SELECT and then granted ALL, so the grantee had no SELECT for a moment. `["ALL", "SELECT"]` to `["ALL"]` revoked SELECT and granted nothing, so SELECT was gone for good while the plan showed no change. Grants changed this way with an earlier version are recorded without the lost privilege after the upgrade; run `terraform apply -replace=<address>` for them
+- Removing `ALL` from a list that keeps another privilege (for example `["ALL", "SELECT"]` to `["SELECT"]`) no longer removes every privilege. Before, REVOKE ALL also took SELECT and it was not granted again until a second apply. Now only the privileges the new list does not name are revoked, and every privilege of the new list that is missing is granted
+- Privileges written in lower or mixed case (for example `["select"]`) no longer show a change on every plan. State keeps the spelling from the configuration
+
+### Changed
+- The release job imports the GPG key before it creates the release tag, so a wrong key or passphrase fails before the tag exists. A re-run of a failed release reuses the tag when it already points at the release commit, instead of failing with "tag already exists"
+- Update `crazy-max/ghaction-import-gpg` from v7.0.0 to v7.1.0 in the release job, still pinned to a commit SHA
+
 ## [0.3.3] - 2026-10-30
 
 ### Security

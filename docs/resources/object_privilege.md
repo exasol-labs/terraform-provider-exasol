@@ -3,12 +3,12 @@
 page_title: "exasol_object_privilege Resource - terraform-provider-exasol"
 subcategory: ""
 description: |-
-  Grants object-level privileges to users or roles. Object privileges include SELECT, INSERT, UPDATE, DELETE on tables; USAGE, CREATE TABLE on schemas; etc. You can specify a single privilege or a list of privileges. Use 'ALL' to grant all applicable privileges for the object type.
+  Grants object-level privileges to users or roles. Object privileges include SELECT, INSERT, UPDATE, DELETE on tables; USAGE, CREATE TABLE on schemas; etc. You can specify a single privilege or a list of privileges. Use 'ALL' to grant all applicable privileges for the object type. Exasol stores ALL as one privilege row per privilege, and which rows it creates depends on the object type, the grantee (REFERENCES is granted to users, never to roles) and the Exasol version. The provider records the rows Exasol created for ALL and reports drift when any of them is revoked outside Terraform; apply then grants ALL again. For grants created before provider 0.3.4, or imported, the rows that exist at the first terraform apply (or terraform apply -refresh-only) are recorded; terraform plan does not save them.
 ---
 
 # exasol_object_privilege (Resource)
 
-Grants object-level privileges to users or roles. Object privileges include SELECT, INSERT, UPDATE, DELETE on tables; USAGE, CREATE TABLE on schemas; etc. You can specify a single privilege or a list of privileges. Use 'ALL' to grant all applicable privileges for the object type.
+Grants object-level privileges to users or roles. Object privileges include SELECT, INSERT, UPDATE, DELETE on tables; USAGE, CREATE TABLE on schemas; etc. You can specify a single privilege or a list of privileges. Use 'ALL' to grant all applicable privileges for the object type. Exasol stores ALL as one privilege row per privilege, and which rows it creates depends on the object type, the grantee (REFERENCES is granted to users, never to roles) and the Exasol version. The provider records the rows Exasol created for ALL and reports drift when any of them is revoked outside Terraform; apply then grants ALL again. For grants created before provider 0.3.4, or imported, the rows that exist at the first terraform apply (or terraform apply -refresh-only) are recorded; terraform plan does not save them.
 
 ## Example Usage
 

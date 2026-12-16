@@ -3023,3 +3023,350 @@ resource "exasol_connection_grant" "test" {
 		},
 	})
 }
+
+// Exasol stores ALL as one row per privilege, and the rows depend on the object
+// type and the grantee (REFERENCES goes to users, never to roles). A partial
+// REVOKE outside Terraform must show as drift, and apply must restore every row.
+func TestAccObjectPrivilege_AllPartialRevoke(t *testing.T) {
+	db := testAccDB(t)
+	const user = "ACC_ALLDRIFT_U"
+	grant := func(name, grantee, objectType, object string, privileges string) string {
+		return fmt.Sprintf(`
+resource "exasol_object_privilege" "%s" {
+  grantee     = %s
+  privileges  = %s
+  object_type = "%s"
+  object_name = "%s"
+}`, name, grantee, privileges, objectType, object)
+	}
+	config := func(srPrivileges string) string {
+		return providerConfig() + `
+resource "exasol_role" "r" {
+  name = "ACC_ALLDRIFT_R"
+}` +
+			grant("sr", "exasol_role.r.name", "SCHEMA", "ACC_ALLDRIFT_S", srPrivileges) +
+			grant("su", `"`+user+`"`, "SCHEMA", "ACC_ALLDRIFT_S", `["ALL"]`) +
+			grant("tr", "exasol_role.r.name", "TABLE", "ACC_ALLDRIFT_S.T", `["ALL"]`) +
+			grant("tu", `"`+user+`"`, "TABLE", "ACC_ALLDRIFT_S.T", `["ALL"]`) +
+			grant("vr", "exasol_role.r.name", "VIEW", "ACC_ALLDRIFT_S.V", `["ALL"]`)
+	}
+	// rows lists the privileges per grantee and object, e.g. "ACC_ALLDRIFT_R T" -> "ALTER,DELETE,...".
+	rows := func() (map[string]string, error) {
+		res, err := db.Query(`SELECT GRANTEE || ' ' || OBJECT_NAME, GROUP_CONCAT(PRIVILEGE ORDER BY PRIVILEGE)
+FROM EXA_DBA_OBJ_PRIVS WHERE GRANTEE IN ('ACC_ALLDRIFT_R', '` + user + `') GROUP BY GRANTEE, OBJECT_NAME`)
+		if err != nil {
+			return nil, err
+		}
+		defer res.Close()
+		m := map[string]string{}
+		for res.Next() {
+			var k, v string
+			if err := res.Scan(&k, &v); err != nil {
+				return nil, err
+			}
+			m[k] = v
+		}
+		return m, res.Err()
+	}
+	var full map[string]string
+	sameAsFull := func(_ *terraform.State) error {
+		got, err := rows()
+		if err != nil {
+			return err
+		}
+		if fmt.Sprint(got) != fmt.Sprint(full) {
+			return fmt.Errorf("privileges after apply:\n%v\nwant:\n%v", got, full)
+		}
+		return nil
+	}
+	revoke := func(stmts ...string) func() {
+		return func() {
+			for _, stmt := range stmts {
+				if _, err := db.Exec(stmt); err != nil {
+					t.Fatalf("%s: %v", stmt, err)
+				}
+			}
+		}
+	}
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			t.Cleanup(func() {
+				_, _ = db.Exec(`DROP SCHEMA IF EXISTS ACC_ALLDRIFT_S CASCADE`)
+				_, _ = db.Exec(`DROP USER IF EXISTS ` + user + ` CASCADE`)
+				db.Close()
+			})
+			for _, stmt := range []string{
+				`DROP USER IF EXISTS ` + user + ` CASCADE`,
+				`CREATE SCHEMA IF NOT EXISTS ACC_ALLDRIFT_S`,
+				`CREATE OR REPLACE TABLE ACC_ALLDRIFT_S.T (A INT)`,
+				`CREATE OR REPLACE VIEW ACC_ALLDRIFT_S.V AS SELECT A FROM ACC_ALLDRIFT_S.T`,
+				`CREATE USER ` + user + ` IDENTIFIED BY "Acc_Alldrift_1"`,
+			} {
+				if _, err := db.Exec(stmt); err != nil {
+					t.Fatalf("setup %q: %v", stmt, err)
+				}
+			}
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckObjectPrivilegeDestroy,
+		Steps: []resource.TestStep{
+			// ALL on schema, table and view, to a role and a user: no drift.
+			{
+				Config: config(`["ALL"]`),
+				Check: func(_ *terraform.State) error {
+					var err error
+					if full, err = rows(); err != nil {
+						return err
+					}
+					if !strings.Contains(full[user+" T"], "REFERENCES") || strings.Contains(full["ACC_ALLDRIFT_R T"], "REFERENCES") {
+						return fmt.Errorf("ALL on a table: want REFERENCES for the user only, got %v", full)
+					}
+					return nil
+				},
+			},
+			// Partial revokes: one row from each of three grants. Only those
+			// three plan an update, and apply restores every row.
+			{
+				PreConfig: revoke(
+					`REVOKE SELECT ON SCHEMA ACC_ALLDRIFT_S FROM ACC_ALLDRIFT_R`,
+					`REVOKE INSERT ON ACC_ALLDRIFT_S.T FROM ACC_ALLDRIFT_R`,
+					`REVOKE REFERENCES ON ACC_ALLDRIFT_S.T FROM `+user,
+				),
+				Config: config(`["ALL"]`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("exasol_object_privilege.sr", plancheck.ResourceActionUpdate),
+						plancheck.ExpectResourceAction("exasol_object_privilege.tr", plancheck.ResourceActionUpdate),
+						plancheck.ExpectResourceAction("exasol_object_privilege.tu", plancheck.ResourceActionUpdate),
+						plancheck.ExpectResourceAction("exasol_object_privilege.su", plancheck.ResourceActionNoop),
+						plancheck.ExpectResourceAction("exasol_object_privilege.vr", plancheck.ResourceActionNoop),
+					},
+				},
+				Check: sameAsFull,
+			},
+			// ALL on a view is one row (SELECT): revoking it removes the grant.
+			{
+				PreConfig: revoke(`REVOKE SELECT ON ACC_ALLDRIFT_S.V FROM ACC_ALLDRIFT_R`),
+				Config:    config(`["ALL"]`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("exasol_object_privilege.vr", plancheck.ResourceActionCreate),
+					},
+				},
+				Check: sameAsFull,
+			},
+			// After a partial revoke, narrowing ALL to explicit privileges
+			// keeps exactly those and revokes the rest.
+			{
+				PreConfig: revoke(`REVOKE USAGE ON SCHEMA ACC_ALLDRIFT_S FROM ACC_ALLDRIFT_R`),
+				Config:    config(`["SELECT", "USAGE"]`),
+				Check: func(_ *terraform.State) error {
+					got, err := rows()
+					if err != nil {
+						return err
+					}
+					if got["ACC_ALLDRIFT_R ACC_ALLDRIFT_S"] != "SELECT,USAGE" {
+						return fmt.Errorf("schema privileges of role: got %q, want SELECT,USAGE", got["ACC_ALLDRIFT_R ACC_ALLDRIFT_S"])
+					}
+					return nil
+				},
+			},
+			// And back to ALL: every row again.
+			{
+				Config: config(`["ALL"]`),
+				Check:  sameAsFull,
+			},
+		},
+	})
+}
+
+// State written by v0.3.3 has no recorded ALL rows. The first refresh must not
+// plan a change, must record the rows that exist, and later partial revokes
+// must show as drift. Not parallel: it sets the provider namespace so the
+// registry release and this build share one provider address.
+func TestAccObjectPrivilege_AllUpgradeFromUnrecordedState(t *testing.T) {
+	t.Setenv("TF_ACC_PROVIDER_NAMESPACE", "exasol-labs")
+	db := testAccDB(t)
+	t.Cleanup(func() { db.Close() })
+	config := providerConfig() + `
+terraform {
+  required_providers {
+    exasol = {
+      source = "exasol-labs/exasol"
+    }
+  }
+}
+resource "exasol_schema" "s" {
+  name = "ACC_ALLUPG_S"
+}
+resource "exasol_role" "r" {
+  name = "ACC_ALLUPG_R"
+}
+resource "exasol_object_privilege" "all" {
+  grantee     = exasol_role.r.name
+  privileges  = ["ALL"]
+  object_type = "SCHEMA"
+  object_name = exasol_schema.s.name
+}`
+	count := func() (int, error) {
+		var n int
+		err := db.QueryRow(`SELECT COUNT(*) FROM EXA_DBA_OBJ_PRIVS WHERE GRANTEE = 'ACC_ALLUPG_R'`).Scan(&n)
+		return n, err
+	}
+	var full int
+	resource.Test(t, resource.TestCase{
+		PreCheck:     func() { testAccPreCheck(t) },
+		CheckDestroy: testAccCheckObjectPrivilegeDestroy,
+		Steps: []resource.TestStep{
+			{
+				ExternalProviders: map[string]resource.ExternalProvider{
+					"exasol": {Source: "exasol-labs/exasol", VersionConstraint: "0.3.3"},
+				},
+				Config: config,
+				Check: func(_ *terraform.State) error {
+					var err error
+					full, err = count()
+					return err
+				},
+			},
+			{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Config:                   config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				PreConfig: func() {
+					if _, err := db.Exec(`REVOKE SELECT ON SCHEMA ACC_ALLUPG_S FROM ACC_ALLUPG_R`); err != nil {
+						t.Fatalf("revoke outside Terraform: %v", err)
+					}
+				},
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("exasol_object_privilege.all", plancheck.ResourceActionUpdate),
+					},
+				},
+				Check: func(_ *terraform.State) error {
+					n, err := count()
+					if err != nil {
+						return err
+					}
+					if n != full {
+						return fmt.Errorf("rows after apply: %d, want %d", n, full)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// Edge cases of ALL and of the privileges list: state saved after a partial
+// revoke (apply -refresh-only), then narrowing or destroy; removing ALL from a
+// list that keeps a privilege; repeated entries and lower case; adding to a
+// list with ALL after a partial revoke.
+func TestAccObjectPrivilege_AllEdgeCases(t *testing.T) {
+	db := testAccDB(t)
+	config := func(privileges string) string {
+		c := providerConfig() + `
+resource "exasol_role" "r" {
+  name = "ACC_ALLEDGE_R"
+}`
+		if privileges == "" {
+			return c
+		}
+		return c + `
+resource "exasol_object_privilege" "p" {
+  grantee     = exasol_role.r.name
+  privileges  = ` + privileges + `
+  object_type = "SCHEMA"
+  object_name = "ACC_ALLEDGE_S"
+}`
+	}
+	rows := func() (string, error) {
+		var v sql.NullString
+		err := db.QueryRow(`SELECT GROUP_CONCAT(PRIVILEGE ORDER BY PRIVILEGE) FROM EXA_DBA_OBJ_PRIVS WHERE GRANTEE = 'ACC_ALLEDGE_R'`).Scan(&v)
+		return v.String, err
+	}
+	var full string
+	expect := func(want *string) resource.TestCheckFunc {
+		return func(_ *terraform.State) error {
+			got, err := rows()
+			if err != nil {
+				return err
+			}
+			if got != *want {
+				return fmt.Errorf("privileges of ACC_ALLEDGE_R: got %q, want %q", got, *want)
+			}
+			return nil
+		}
+	}
+	str := func(s string) *string { return &s }
+	exec := func(stmts ...string) func() {
+		return func() {
+			for _, stmt := range stmts {
+				if _, err := db.Exec(stmt); err != nil {
+					t.Fatalf("%s: %v", stmt, err)
+				}
+			}
+		}
+	}
+	const revokeInsert = `REVOKE INSERT ON SCHEMA ACC_ALLEDGE_S FROM ACC_ALLEDGE_R`
+	const grantInsert = `GRANT INSERT ON SCHEMA ACC_ALLEDGE_S TO ACC_ALLEDGE_R`
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			t.Cleanup(func() {
+				_, _ = db.Exec(`DROP SCHEMA IF EXISTS ACC_ALLEDGE_S CASCADE`)
+				db.Close()
+			})
+			exec(`CREATE SCHEMA IF NOT EXISTS ACC_ALLEDGE_S`)()
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckObjectPrivilegeDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: config(`["ALL"]`),
+				Check: func(_ *terraform.State) error {
+					var err error
+					full, err = rows()
+					return err
+				},
+			},
+			// State saved with the rows left after a partial revoke, then
+			// INSERT granted again outside Terraform. Narrowing to SELECT
+			// must revoke every other row, INSERT included.
+			{PreConfig: exec(revokeInsert), RefreshState: true, ExpectNonEmptyPlan: true},
+			{PreConfig: exec(grantInsert), Config: config(`["SELECT"]`), Check: expect(str("SELECT"))},
+			{Config: config(`["ALL"]`), Check: expect(&full)},
+			// The same, then the grant is removed: nothing may stay.
+			{PreConfig: exec(revokeInsert), RefreshState: true, ExpectNonEmptyPlan: true},
+			{PreConfig: exec(grantInsert), Config: config(""), Check: expect(str(""))},
+			// Removing ALL keeps the privileges the new list names.
+			{Config: config(`["ALL", "SELECT"]`), Check: expect(&full)},
+			{Config: config(`["SELECT"]`), Check: expect(str("SELECT"))},
+			{Config: config(`["ALL", "SELECT"]`), Check: expect(&full)},
+			{Config: config(`["SELECT", "INSERT"]`), Check: expect(str("INSERT,SELECT"))},
+			// Lower case and repeated entries: no change on the next plan
+			// (the test framework fails a step whose follow-up plan is not empty).
+			{Config: config(`["all"]`), Check: expect(&full)},
+			{Config: config(`["Select", "SELECT", "insert"]`), Check: expect(str("INSERT,SELECT"))},
+			{Config: config(`["ALL", "ALL"]`), Check: expect(&full)},
+			// A partial revoke, then a change that keeps ALL: every row again.
+			{
+				PreConfig: exec(revokeInsert),
+				Config:    config(`["ALL", "SELECT"]`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("exasol_object_privilege.p", plancheck.ResourceActionUpdate),
+					},
+				},
+				Check: expect(&full),
+			},
+		},
+	})
+}
