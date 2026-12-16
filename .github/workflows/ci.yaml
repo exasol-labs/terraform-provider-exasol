@@ -122,15 +122,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Create tag
-        if: steps.check.outputs.skip == 'false'
-        run: |
-          ver=${{ steps.check.outputs.version }}
-          git config user.name "github-actions"
-          git config user.email "github-actions@github.com"
-          git tag "v$ver" -m "Release v$ver"
-          git push origin "v$ver"
-
       - name: Extract release notes from CHANGELOG.md
         if: steps.check.outputs.skip == 'false'
         run: |
@@ -153,6 +144,26 @@ jobs:
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
           git_user_signingkey: true
           git_commit_gpgsign: true
+
+      # After the GPG import, so a bad key or passphrase fails before the tag
+      # exists. A re-run after a later failure finds the tag at HEAD and
+      # reuses it; a tag on another commit stops the job.
+      - name: Create tag
+        if: steps.check.outputs.skip == 'false'
+        run: |
+          ver=${{ steps.check.outputs.version }}
+          if git rev-parse -q --verify "refs/tags/v$ver" >/dev/null; then
+            if [ "$(git rev-list -n 1 "v$ver")" = "$(git rev-parse HEAD)" ]; then
+              echo "Tag v$ver already points at HEAD (re-run), reusing it"
+              exit 0
+            fi
+            echo "::error::Tag v$ver exists on another commit"
+            exit 1
+          fi
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git tag "v$ver" -m "Release v$ver"
+          git push origin "v$ver"
 
       - name: Run goreleaser
         if: steps.check.outputs.skip == 'false'

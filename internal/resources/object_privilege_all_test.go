@@ -2,8 +2,11 @@ package resources
 
 import (
 	"context"
+	"database/sql"
 	"reflect"
 	"testing"
+
+	_ "github.com/exasol/exasol-driver-go"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
@@ -61,5 +64,44 @@ func TestContainsAll(t *testing.T) {
 		if got := containsAll(tc.have, tc.want); got != tc.ok {
 			t.Errorf("containsAll(%v, %v) = %v, want %v", tc.have, tc.want, got, tc.ok)
 		}
+	}
+}
+
+// A failed read after GRANT ALL must not fail the apply (that would taint a
+// working grant): it is a warning, and the stale record is removed so the next
+// refresh records the rows that exist then.
+func TestRecordAllPrivilegesReadFailure(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("exasol", "exa:localhost:1;user=x;password=x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close() // every query now fails
+	p := mapPrivate{}
+	_ = storeAllPrivileges(ctx, p, []string{"SELECT"})
+	d := recordAllPrivileges(ctx, db, p, "R", "SCHEMA", "S", []string{"ALL"})
+	if d.HasError() || d.WarningsCount() != 1 {
+		t.Fatalf("want one warning and no error, got %v", d)
+	}
+	if _, known := knownAllPrivileges(ctx, p); known {
+		t.Fatal("stale record kept after a failed read")
+	}
+	if d := recordAllPrivileges(ctx, db, p, "R", "SCHEMA", "S", []string{"SELECT"}); d.HasError() {
+		t.Fatalf("without ALL no read is needed, got %v", d)
+	}
+}
+
+func TestWithRecordedAll(t *testing.T) {
+	ctx := context.Background()
+	p := mapPrivate{}
+	if got := withRecordedAll(ctx, p, []string{"SELECT"}); !reflect.DeepEqual(got, []string{"SELECT"}) {
+		t.Fatalf("no record: got %v", got)
+	}
+	_ = storeAllPrivileges(ctx, p, []string{"INSERT", "SELECT"})
+	if got := withRecordedAll(ctx, p, []string{"SELECT"}); !reflect.DeepEqual(got, []string{"ALL", "SELECT"}) {
+		t.Fatalf("record, no ALL: got %v", got)
+	}
+	if got := withRecordedAll(ctx, p, []string{"all"}); !reflect.DeepEqual(got, []string{"all"}) {
+		t.Fatalf("record, ALL listed: got %v", got)
 	}
 }

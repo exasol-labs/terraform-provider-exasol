@@ -49,7 +49,8 @@ func (r *ObjectPrivilegeResource) Schema(_ context.Context, _ resource.SchemaReq
 			"object type, the grantee (REFERENCES is granted to users, never to roles) and the Exasol version. " +
 			"The provider records the rows Exasol created for ALL and reports drift when any of them is revoked " +
 			"outside Terraform; apply then grants ALL again. For grants created before provider 0.3.4, or imported, " +
-			"the rows that exist at the first refresh are recorded.",
+			"the rows that exist at the first terraform apply (or terraform apply -refresh-only) are recorded; " +
+			"terraform plan does not save them.",
 		Attributes: map[string]schema.Attribute{
 			"grantee": schema.StringAttribute{
 				Required:    true,
@@ -173,15 +174,11 @@ func (r *ObjectPrivilegeResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 
-	// Check if privileges exist
+	// Check if privileges exist. Each privilege that is held keeps its entry
+	// as written in state (spelling and repeats), so a config such as
+	// ["select"] or ["SELECT", "SELECT"] does not show a change on every plan.
 	var foundPrivileges []string
-	seen := make(map[string]bool)
-	found := func(priv string) {
-		if !seen[priv] {
-			seen[priv] = true
-			foundPrivileges = append(foundPrivileges, priv)
-		}
-	}
+	var leftover []string
 	for _, privilege := range privileges {
 		priv := strings.ToUpper(privilege)
 		if priv == "ALL" {
@@ -197,20 +194,22 @@ func (r *ObjectPrivilegeResource) Read(ctx context.Context, req resource.ReadReq
 			recorded, known := knownAllPrivileges(ctx, req.Private)
 			if !known && len(rows) > 0 {
 				// State from before the rows were recorded, or an import: the
-				// rows that exist now become the reference.
+				// rows that exist now become the reference. It is saved with
+				// the next apply (or apply -refresh-only), not by plan.
 				recorded = rows
 				resp.Diagnostics.Append(storeAllPrivileges(ctx, resp.Private, rows)...)
 			}
-			if len(rows) > 0 && containsAll(rows, recorded) {
-				found("ALL")
+			if len(rows) == 0 {
+				continue
+			}
+			if containsAll(rows, recorded) {
+				foundPrivileges = append(foundPrivileges, privilege)
 				continue
 			}
 			tflog.Info(ctx, "ALL privilege incomplete, rows were revoked outside Terraform", map[string]any{
 				"grantee": grantee, "object": objectName, "recorded": recorded, "present": rows,
 			})
-			for _, row := range rows {
-				found(row)
-			}
+			leftover = append(leftover, rows...)
 			continue
 		}
 		exists, err := cachedObjectPrivilegeExists(ctx, r.db, r.reads, grantee, priv, objectType, objectName)
@@ -219,7 +218,18 @@ func (r *ObjectPrivilegeResource) Read(ctx context.Context, req resource.ReadReq
 			return
 		}
 		if exists {
-			found(priv)
+			foundPrivileges = append(foundPrivileges, privilege)
+		}
+	}
+	// The rows left of an incomplete ALL, once each, after the entries above.
+	seen := make(map[string]bool)
+	for _, p := range foundPrivileges {
+		seen[strings.ToUpper(p)] = true
+	}
+	for _, row := range leftover {
+		if !seen[row] {
+			seen[row] = true
+			foundPrivileges = append(foundPrivileges, row)
 		}
 	}
 
@@ -266,6 +276,7 @@ func (r *ObjectPrivilegeResource) Update(ctx context.Context, req resource.Updat
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	oldPrivileges = withRecordedAll(ctx, req.Private, oldPrivileges)
 
 	oldGrantee := strings.ToUpper(state.Grantee.ValueString())
 	newGrantee := strings.ToUpper(plan.Grantee.ValueString())
@@ -411,35 +422,72 @@ func (r *ObjectPrivilegeResource) Update(ctx context.Context, req resource.Updat
 			newPrivSet[strings.ToUpper(p)] = true
 		}
 
-		// Revoke privileges that are no longer in the list. Lookup and REVOKE
-		// use the known target, as in the other branches; it equals newTarget
-		// here (otherwise the branch above runs).
-		// ALL covers every object privilege, so with ALL in the new list
-		// nothing is revoked (e.g. the rows left after a partial REVOKE).
+		// Lookup, REVOKE and GRANT use the known target, as in the other
+		// branches; it equals newTarget here (otherwise the branch above runs).
 		lookupName := oldTarget
-		for priv := range oldPrivSet {
-			if newPrivSet[priv] || newPrivSet["ALL"] {
-				continue
-			}
-			exists, err := checkObjectPrivilegeExists(ctx, r.db, newGrantee, priv, newObjectType, lookupName)
-			if err != nil {
-				resp.Diagnostics.AddError("Check object privilege failed", err.Error())
+		if newPrivSet["ALL"] {
+			// ALL covers every object privilege: nothing is revoked (e.g. the
+			// rows left after a partial REVOKE). GRANT ALL runs every time, it
+			// is idempotent, so the rows recorded below are complete even if
+			// a privilege was revoked after the plan was made.
+			grantStmt := fmt.Sprintf(`GRANT ALL ON %s %s TO "%s"`, newObjectType, newObjectName, newGrantee)
+			tflog.Info(ctx, "Granting ALL", map[string]any{"sql": grantStmt})
+			if _, err := execWrite(ctx, r.db, r.reads, grantStmt); err != nil {
+				resp.Diagnostics.AddError("GRANT ALL failed", err.Error())
 				return
 			}
-			if !exists {
-				continue
+		} else {
+			// Revoke what the new list does not name. If the old list had
+			// ALL, that is every row the grantee holds now, one by one: REVOKE
+			// ALL would also remove the privileges the new list keeps.
+			revoke := make(map[string]bool)
+			for priv := range oldPrivSet {
+				if priv != "ALL" {
+					revoke[priv] = true
+				}
 			}
-			revokeStmt := fmt.Sprintf(`REVOKE %s ON %s %s FROM "%s"`, priv, newObjectType, qualify(lookupName), newGrantee)
-			tflog.Info(ctx, "Revoking removed privilege", map[string]any{"sql": revokeStmt})
-			if _, err := execWrite(ctx, r.db, r.reads, revokeStmt); err != nil {
-				resp.Diagnostics.AddError(fmt.Sprintf("REVOKE %s failed", priv), err.Error())
-				return
+			if oldPrivSet["ALL"] {
+				rows, err := objectPrivilegeRows(ctx, r.db, newGrantee, newObjectType, lookupName)
+				if err != nil {
+					resp.Diagnostics.AddError("Check object privilege failed", err.Error())
+					return
+				}
+				for _, row := range rows {
+					revoke[row] = true
+				}
 			}
-		}
+			for _, priv := range sortedKeys(revoke) {
+				if newPrivSet[priv] {
+					continue
+				}
+				exists, err := checkObjectPrivilegeExists(ctx, r.db, newGrantee, priv, newObjectType, lookupName)
+				if err != nil {
+					resp.Diagnostics.AddError("Check object privilege failed", err.Error())
+					return
+				}
+				if !exists {
+					continue
+				}
+				revokeStmt := fmt.Sprintf(`REVOKE %s ON %s %s FROM "%s"`, priv, newObjectType, qualify(lookupName), newGrantee)
+				tflog.Info(ctx, "Revoking removed privilege", map[string]any{"sql": revokeStmt})
+				if _, err := execWrite(ctx, r.db, r.reads, revokeStmt); err != nil {
+					resp.Diagnostics.AddError(fmt.Sprintf("REVOKE %s failed", priv), err.Error())
+					return
+				}
+			}
 
-		// Grant new privileges
-		for priv := range newPrivSet {
-			if !oldPrivSet[priv] {
+			// Grant every privilege of the new list that is missing. One that
+			// was in the old list can be missing too, e.g. after a partial
+			// REVOKE outside Terraform.
+			for _, priv := range sortedKeys(newPrivSet) {
+				exists, err := checkObjectPrivilegeExists(ctx, r.db, newGrantee, priv, newObjectType, lookupName)
+				if err != nil {
+					resp.Diagnostics.AddError("Check object privilege failed", err.Error())
+					return
+				}
+				if exists {
+					continue
+				}
 				grantStmt := fmt.Sprintf(`GRANT %s ON %s %s TO "%s"`, priv, newObjectType, newObjectName, newGrantee)
 				tflog.Info(ctx, "Granting new privilege", map[string]any{"sql": grantStmt})
 				if _, err := execWrite(ctx, r.db, r.reads, grantStmt); err != nil {
@@ -508,8 +556,10 @@ func (r *ObjectPrivilegeResource) Delete(ctx context.Context, req resource.Delet
 	}
 
 	// Revoke each privilege that still exists; a renamed or dropped grantee
-	// leaves nothing to revoke.
-	for _, privilege := range privileges {
+	// leaves nothing to revoke. With ALL recorded, REVOKE ALL also removes
+	// rows that state no longer lists (state lists only the rows left after a
+	// partial REVOKE, and one of the others may have been granted again).
+	for _, privilege := range withRecordedAll(ctx, req.Private, privileges) {
 		priv := strings.ToUpper(privilege)
 		exists, err := checkObjectPrivilegeExists(ctx, r.db, grantee, priv, objectType, lookupName)
 		if err != nil {
@@ -802,11 +852,39 @@ func recordAllPrivileges(ctx context.Context, db *sql.DB, p privateSetter, grant
 		}
 		rows, err := objectPrivilegeRows(ctx, db, grantee, objectType, target)
 		if err != nil {
-			var diags diag.Diagnostics
-			diags.AddError("Read ALL privileges failed", err.Error())
+			// The grant is made; failing here would taint it, and the next
+			// apply would revoke and grant it again. Without a record, the
+			// next refresh records the rows that exist then.
+			diags := storeAllPrivileges(ctx, p, nil)
+			diags.AddWarning("Could not record ALL privileges",
+				"GRANT ALL succeeded, but reading the privileges it created failed: "+err.Error()+
+					". The next refresh records the privileges that exist then.")
 			return diags
 		}
 		return storeAllPrivileges(ctx, p, rows)
 	}
 	return storeAllPrivileges(ctx, p, nil)
+}
+
+// withRecordedAll adds ALL to privileges when ALL rows are recorded but the
+// list has no ALL: Read lists only the rows left after a partial REVOKE.
+func withRecordedAll(ctx context.Context, p privateGetter, privileges []string) []string {
+	if _, known := knownAllPrivileges(ctx, p); !known {
+		return privileges
+	}
+	for _, priv := range privileges {
+		if strings.ToUpper(priv) == "ALL" {
+			return privileges
+		}
+	}
+	return append([]string{"ALL"}, privileges...)
+}
+
+func sortedKeys(m map[string]bool) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

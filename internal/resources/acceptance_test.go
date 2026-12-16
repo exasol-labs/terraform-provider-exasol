@@ -3091,7 +3091,13 @@ FROM EXA_DBA_OBJ_PRIVS WHERE GRANTEE IN ('ACC_ALLDRIFT_R', '` + user + `') GROUP
 	resource.ParallelTest(t, resource.TestCase{
 		PreCheck: func() {
 			testAccPreCheck(t)
+			t.Cleanup(func() {
+				_, _ = db.Exec(`DROP SCHEMA IF EXISTS ACC_ALLDRIFT_S CASCADE`)
+				_, _ = db.Exec(`DROP USER IF EXISTS ` + user + ` CASCADE`)
+				db.Close()
+			})
 			for _, stmt := range []string{
+				`DROP USER IF EXISTS ` + user + ` CASCADE`,
 				`CREATE SCHEMA IF NOT EXISTS ACC_ALLDRIFT_S`,
 				`CREATE OR REPLACE TABLE ACC_ALLDRIFT_S.T (A INT)`,
 				`CREATE OR REPLACE VIEW ACC_ALLDRIFT_S.V AS SELECT A FROM ACC_ALLDRIFT_S.T`,
@@ -3101,11 +3107,6 @@ FROM EXA_DBA_OBJ_PRIVS WHERE GRANTEE IN ('ACC_ALLDRIFT_R', '` + user + `') GROUP
 					t.Fatalf("setup %q: %v", stmt, err)
 				}
 			}
-			t.Cleanup(func() {
-				_, _ = db.Exec(`DROP SCHEMA IF EXISTS ACC_ALLDRIFT_S CASCADE`)
-				_, _ = db.Exec(`DROP USER IF EXISTS ` + user + ` CASCADE`)
-				db.Close()
-			})
 		},
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy:             testAccCheckObjectPrivilegeDestroy,
@@ -3259,6 +3260,112 @@ resource "exasol_object_privilege" "all" {
 					}
 					return nil
 				},
+			},
+		},
+	})
+}
+
+// Edge cases of ALL and of the privileges list: state saved after a partial
+// revoke (apply -refresh-only), then narrowing or destroy; removing ALL from a
+// list that keeps a privilege; repeated entries and lower case; adding to a
+// list with ALL after a partial revoke.
+func TestAccObjectPrivilege_AllEdgeCases(t *testing.T) {
+	db := testAccDB(t)
+	config := func(privileges string) string {
+		c := providerConfig() + `
+resource "exasol_role" "r" {
+  name = "ACC_ALLEDGE_R"
+}`
+		if privileges == "" {
+			return c
+		}
+		return c + `
+resource "exasol_object_privilege" "p" {
+  grantee     = exasol_role.r.name
+  privileges  = ` + privileges + `
+  object_type = "SCHEMA"
+  object_name = "ACC_ALLEDGE_S"
+}`
+	}
+	rows := func() (string, error) {
+		var v sql.NullString
+		err := db.QueryRow(`SELECT GROUP_CONCAT(PRIVILEGE ORDER BY PRIVILEGE) FROM EXA_DBA_OBJ_PRIVS WHERE GRANTEE = 'ACC_ALLEDGE_R'`).Scan(&v)
+		return v.String, err
+	}
+	var full string
+	expect := func(want *string) resource.TestCheckFunc {
+		return func(_ *terraform.State) error {
+			got, err := rows()
+			if err != nil {
+				return err
+			}
+			if got != *want {
+				return fmt.Errorf("privileges of ACC_ALLEDGE_R: got %q, want %q", got, *want)
+			}
+			return nil
+		}
+	}
+	str := func(s string) *string { return &s }
+	exec := func(stmts ...string) func() {
+		return func() {
+			for _, stmt := range stmts {
+				if _, err := db.Exec(stmt); err != nil {
+					t.Fatalf("%s: %v", stmt, err)
+				}
+			}
+		}
+	}
+	const revokeInsert = `REVOKE INSERT ON SCHEMA ACC_ALLEDGE_S FROM ACC_ALLEDGE_R`
+	const grantInsert = `GRANT INSERT ON SCHEMA ACC_ALLEDGE_S TO ACC_ALLEDGE_R`
+	resource.ParallelTest(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			t.Cleanup(func() {
+				_, _ = db.Exec(`DROP SCHEMA IF EXISTS ACC_ALLEDGE_S CASCADE`)
+				db.Close()
+			})
+			exec(`CREATE SCHEMA IF NOT EXISTS ACC_ALLEDGE_S`)()
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckObjectPrivilegeDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: config(`["ALL"]`),
+				Check: func(_ *terraform.State) error {
+					var err error
+					full, err = rows()
+					return err
+				},
+			},
+			// State saved with the rows left after a partial revoke, then
+			// INSERT granted again outside Terraform. Narrowing to SELECT
+			// must revoke every other row, INSERT included.
+			{PreConfig: exec(revokeInsert), RefreshState: true, ExpectNonEmptyPlan: true},
+			{PreConfig: exec(grantInsert), Config: config(`["SELECT"]`), Check: expect(str("SELECT"))},
+			{Config: config(`["ALL"]`), Check: expect(&full)},
+			// The same, then the grant is removed: nothing may stay.
+			{PreConfig: exec(revokeInsert), RefreshState: true, ExpectNonEmptyPlan: true},
+			{PreConfig: exec(grantInsert), Config: config(""), Check: expect(str(""))},
+			// Removing ALL keeps the privileges the new list names.
+			{Config: config(`["ALL", "SELECT"]`), Check: expect(&full)},
+			{Config: config(`["SELECT"]`), Check: expect(str("SELECT"))},
+			{Config: config(`["ALL", "SELECT"]`), Check: expect(&full)},
+			{Config: config(`["SELECT", "INSERT"]`), Check: expect(str("INSERT,SELECT"))},
+			// Lower case and repeated entries: no change on the next plan
+			// (the test framework fails a step whose follow-up plan is not empty).
+			{Config: config(`["all"]`), Check: expect(&full)},
+			{Config: config(`["Select", "SELECT", "insert"]`), Check: expect(str("INSERT,SELECT"))},
+			{Config: config(`["ALL", "ALL"]`), Check: expect(&full)},
+			// A partial revoke, then a change that keeps ALL: every row again.
+			{
+				PreConfig: exec(revokeInsert),
+				Config:    config(`["ALL", "SELECT"]`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("exasol_object_privilege.p", plancheck.ResourceActionUpdate),
+					},
+				},
+				Check: expect(&full),
 			},
 		},
 	})
